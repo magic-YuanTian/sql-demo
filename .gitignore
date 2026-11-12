@@ -1,0 +1,8 @@
+# BIRD databases (~18 GB) — download separately into data/bird/
+data/bird/databases/
+data/bird/*.json
+__pycache__/
+*.pyc
+node_modules/
+.DS_Store
+*.log
