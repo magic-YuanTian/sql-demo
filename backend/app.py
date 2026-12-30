@@ -13,6 +13,7 @@ Endpoints:
 import json
 import os
 import sqlite3
+from sqlite_guard import guard
 from functools import lru_cache
 from pathlib import Path
 
@@ -29,16 +30,24 @@ FRONTEND_DIST = ROOT_DIR / "frontend" / "dist"
 app = Flask(__name__)
 CORS(app)
 
+# Limits for a public, login-free demo; far above what the shipped UI sends.
+app.config["MAX_CONTENT_LENGTH"] = 1 * 1024 * 1024   # request body
+MAX_QUESTION_CHARS = 4000
+MAX_EVIDENCE_CHARS = 8000
+MAX_SQL_CHARS = 20000
+MAX_HISTORY_TURNS = 20           # the pipeline reads the last 5
+MAX_HISTORY_CHARS = 8000         # per turn
+
 
 def _db_path(db_id: str) -> Path:
     p = (BIRD_DB_DIR / db_id / f"{db_id}.sqlite").resolve()
-    if not str(p).startswith(str(BIRD_DB_DIR.resolve())) or not p.exists():
+    if not p.is_relative_to(BIRD_DB_DIR.resolve()) or not p.exists():
         raise FileNotFoundError(f"Unknown database: {db_id}")
     return p
 
 
 def _connect_ro(db_id: str) -> sqlite3.Connection:
-    conn = sqlite3.connect(f"file:{_db_path(db_id)}?mode=ro", uri=True)
+    conn = guard(sqlite3.connect(f"file:{_db_path(db_id)}?mode=ro", uri=True), read_only=True, seconds=20)
     conn.text_factory = lambda b: b.decode(errors="ignore")
     return conn
 
@@ -125,7 +134,9 @@ def table_rows(db_id, table):
 
 @app.post("/api/databases/<db_id>/sql")
 def run_sql(db_id):
-    sql = (request.get_json(silent=True) or {}).get("sql", "").strip()
+    sql = str((request.get_json(silent=True) or {}).get("sql", "")).strip()
+    if len(sql) > MAX_SQL_CHARS:
+        return jsonify({"error": "The query is too long."}), 400
     low = sql.lstrip().lower()
     if not (low.startswith("select") or low.startswith("with")):
         return jsonify({"error": "Only SELECT / WITH queries are allowed."}), 400
@@ -179,6 +190,17 @@ def query_stream():
     skip_confirm = bool(data.get("skip_confirm"))
     if not question or not db_id:
         return jsonify({"error": "question and db_id are required"}), 400
+    try:
+        _db_path(db_id)  # db_id becomes part of a file path in the pipeline
+    except (FileNotFoundError, OSError, ValueError):
+        return jsonify({"error": f"Unknown database: {db_id[:80]}"}), 404
+    if len(question) > MAX_QUESTION_CHARS or len(evidence) > MAX_EVIDENCE_CHARS:
+        return jsonify({"error": "The question is too long."}), 400
+    # Everything here is pasted into model prompts: keep recent, well-formed turns only.
+    history = [
+        {k: (v[:MAX_HISTORY_CHARS] if isinstance(v, str) else v) for k, v in h.items()}
+        for h in history[-MAX_HISTORY_TURNS:] if isinstance(h, dict)
+    ]
 
     def generate():
         try:
@@ -187,7 +209,9 @@ def query_stream():
                                       skip_confirm=skip_confirm):
                 yield f"data: {json.dumps(event, default=str)}\n\n"
         except Exception as e:
-            yield f"data: {json.dumps({'type': 'error', 'message': str(e)})}\n\n"
+            # Details (model endpoint, paths) stay in the server log.
+            print(f"[query_stream] pipeline failed: {type(e).__name__}: {e}", flush=True)
+            yield f"data: {json.dumps({'type': 'error', 'message': 'The pipeline failed on the server. Please try again.'})}\n\n"
         yield "data: {\"type\": \"stream_end\"}\n\n"
 
     return Response(
@@ -204,7 +228,7 @@ def serve_frontend(path="index.html"):
     if path.startswith("api/"):
         return jsonify({"error": "not found"}), 404
     f = (FRONTEND_DIST / path).resolve()
-    if not str(f).startswith(str(FRONTEND_DIST.resolve())) or not f.is_file():
+    if not f.is_relative_to(FRONTEND_DIST.resolve()) or not f.is_file():
         f = FRONTEND_DIST / "index.html"
     if not f.is_file():
         return jsonify({"error": "frontend not built — run `npm run build` in frontend/"}), 404

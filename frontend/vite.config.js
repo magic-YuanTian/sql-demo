@@ -4,9 +4,11 @@ import react from '@vitejs/plugin-react'
 export default defineConfig({
   plugins: [react()],
   server: {
-    port: 3504,
-    // Reached through the public reverse tunnel, so accept any Host header.
-    allowedHosts: true,
+    // Local development only. Never expose this server to the internet: a Vite
+    // development server can read project files and run code on request. The
+    // public demo serves the built files in dist/ instead (npm run build).
+    host: "127.0.0.1",
+    port: 5173,
     proxy: {
       '/api': { target: 'http://127.0.0.1:5094', changeOrigin: true },
     },

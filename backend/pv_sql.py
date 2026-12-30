@@ -1,6 +1,7 @@
 import json
 import re
 import sqlite3
+from sqlite_guard import guard
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -45,8 +46,28 @@ def _maybe_limit_one(sql: str) -> str:
     return f"{s} LIMIT 1"
 
 
+MAX_KEPT_ROWS = 5000  # rows of one result kept in memory; callers only show the first few
+
+
+class _Rows(list):
+    """The first ``MAX_KEPT_ROWS`` rows of a result; ``len()`` is the full row count.
+
+    Model-written SQL can return millions of rows (a join without a condition on
+    a large BIRD database). Callers only slice the first rows and report the
+    count, so the rest is counted but not kept.
+    """
+
+    total = 0
+
+    def __len__(self):
+        return self.total
+
+
 class DatabaseEnv:
     def __init__(self, db_id: str, dataset: str = "spider"):
+        # db_id arrives in the request and is joined into a path below.
+        if not re.fullmatch(r"[A-Za-z0-9_\-]+", str(db_id)):
+            raise ValueError(f"Unknown database: {db_id}")
         self.db_id = db_id
         self.dataset = dataset
         if dataset == "bird":
@@ -57,12 +78,18 @@ class DatabaseEnv:
 
     def execute(self, sql: str) -> Tuple[List[str], List[tuple], Optional[str]]:
         try:
-            conn = sqlite3.connect(self.db_path)
+            conn = guard(sqlite3.connect(self.db_path), read_only=True, seconds=30)  # model-written SQL
             conn.text_factory = lambda b: b.decode(errors="ignore")
             cur = conn.cursor()
             cur.execute(sql)
             cols = [d[0] for d in cur.description] if cur.description else []
-            rows = cur.fetchall()
+            rows = _Rows()
+            total = 0
+            for row in cur:
+                if total < MAX_KEPT_ROWS:
+                    rows.append(row)
+                total += 1
+            rows.total = total
             conn.close()
             return cols, rows, None
         except Exception as e:
@@ -70,7 +97,7 @@ class DatabaseEnv:
 
     def explain_err(self, sql: str) -> Optional[str]:
         try:
-            conn = sqlite3.connect(self.db_path)
+            conn = guard(sqlite3.connect(self.db_path), read_only=True, seconds=30)  # model-written SQL
             conn.text_factory = lambda b: b.decode(errors="ignore")
             cur = conn.cursor()
             cur.execute(f"EXPLAIN QUERY PLAN {sql.strip().rstrip(';')}")

@@ -39,6 +39,19 @@ npm run dev              # Vite dev server on :5173, proxies /api to :5050
 npm run build            # refresh frontend/dist
 ```
 
+The development server is for local use only (it binds to 127.0.0.1). Do not put it
+behind a public address or tunnel: serve the built `frontend/dist` instead.
+
+## Security notes
+
+- Visitor and model-written SQL runs through `backend/sqlite_guard.py`, an SQLite
+  authorizer that allows reads only and refuses `ATTACH`, `VACUUM INTO`, extension
+  loading and unsafe pragmas, with a time limit per query. SQLite read-only mode
+  alone does not stop `ATTACH` or `VACUUM INTO`.
+- Database names from requests are checked against the databases directory.
+- The backend listens on 127.0.0.1. Put a reverse proxy with per-visitor rate
+  limits in front of it for a public deployment, since every question costs model calls.
+
 ## Notes
 
 - **LLM credentials**: `backend/openai_api.py` contains the Azure OpenAI
